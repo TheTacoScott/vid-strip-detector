@@ -1,5 +1,11 @@
 # video-strip-detector
 
+> **AI disclosure:** this is AI driven slop. full stop. i described what i
+> wanted, a robot typed it, i watched the videos and went "outstanding". it only
+> exists to make my [grey17](https://github.com/TheTacoScott/grey17) fan edit
+> software better. if it does something useful for you too, that's wild, and
+> also not on purpose.
+
 Finds the video strips two videos have in common, and the strips that exist in
 only one of them, then renders a side-by-side review video. Audio is ignored for
 matching.
