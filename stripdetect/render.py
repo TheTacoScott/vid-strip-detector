@@ -295,10 +295,18 @@ def _chunk_command(project: Project, chunk: Chunk, threads: int):
         start = item.a_start if name == "A" else item.b_start
         x = left + (start + (chunk.offset if playing else 0)) * chunk.scale
         speed = float(rate) * chunk.scale if playing else 0.0
+        # A playhead often moves about a pixel a second. To glide rather than
+        # hop, it is drawn into a slightly wider sprite whose edge columns fade
+        # by the sub-pixel remainder. The sprite itself sits on even columns,
+        # the finest step a yuv420 overlay can take.
+        position = f"({x - head / 2:.4f}+{{t}}*{speed:.6f})"
+        edge = f"mod({position.format(t='T')},2)"
         graph += (
-            f";color=c=white:s={head}x{bar + 10}:r={rate}[head{number}]"
-            f";[{label}][head{number}]overlay=x='{x - head / 2:.4f}+t*{speed:.6f}'"
-            f":y={y - 5}"
+            f";color=c=black:s={head + 2}x{bar + 10}:r={rate},format=yuva420p,"
+            f"geq=lum=235:cb=128:cr=128:"
+            f"a='255*clip(min(X+1,{edge}+{head})-max(X,{edge}),0,1)'[head{number}]"
+            f";[{label}][head{number}]overlay="
+            f"x='2*floor({position.format(t='t')}/2)':y={y - 5}"
             f":eval=frame:format=yuv420[step{number}]")
         label = f"step{number}"
 
@@ -308,7 +316,7 @@ def _chunk_command(project: Project, chunk: Chunk, threads: int):
         # Source chapters would otherwise be copied in and stretch the chunk's
         # duration, which wrecks the timestamps when chunks are joined.
         "-map_chapters", "-1", "-map_metadata", "-1",
-        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
         "-pix_fmt", "yuv420p", "-threads", str(threads),
         "-video_track_timescale", "90000", str(chunk.output),
     ]
@@ -381,6 +389,16 @@ def write_chapters(project: Project, items, path: Path):
     path.write_text("\n".join(lines) + "\n")
 
 
+def encode_audio(project: Project, items, tracks, work: Path) -> Path:
+    raw = work / "audio.raw"
+    write_audio(project, items, tracks, raw)
+    encoded = work / "audio.m4a"
+    _run(["ffmpeg", "-v", "error", "-nostdin", "-y",
+          "-f", "s16le", "-ar", str(SAMPLE_RATE), "-ac", "2", "-i", str(raw),
+          "-c:a", "aac", "-aac_coder", "fast", "-b:a", "160k", str(encoded)])
+    return encoded
+
+
 def render(project: Project, items, output: Path, tracks, work: Path, progress=None):
     """Render timeline items to an MP4 at `output`, using `work` for scratch."""
     shutil.rmtree(work, ignore_errors=True)
@@ -400,7 +418,9 @@ def render(project: Project, items, output: Path, tracks, work: Path, progress=N
     cores = os.cpu_count() or 4
     workers = max(1, min(cores // 2, len(chunks)))
     threads = max(1, cores // workers)
-    with ThreadPoolExecutor(workers) as pool:
+    # The audio is encoded alongside the video rather than after it.
+    with ThreadPoolExecutor(1) as side, ThreadPoolExecutor(workers) as pool:
+        audio = side.submit(encode_audio, project, items, tracks, work)
         futures = [pool.submit(_run, _chunk_command(project, c, threads)) for c in chunks]
         try:
             for done, future in enumerate(as_completed(futures), 1):
@@ -410,21 +430,22 @@ def render(project: Project, items, output: Path, tracks, work: Path, progress=N
         except BaseException:
             pool.shutdown(cancel_futures=True)
             raise
+        audio = audio.result()
 
     listing = work / "chunks.txt"
     listing.write_text("".join(f"file '{c.output.name}'\n" for c in chunks))
-    audio = work / "audio.raw"
-    write_audio(project, items, tracks, audio)
     chapters = work / "chapters.txt"
     write_chapters(project, items, chapters)
-    joined = work / "joined.mp4"
-    _run(["ffmpeg", "-v", "error", "-nostdin", "-y",
-          "-f", "concat", "-safe", "0", "-i", str(listing),
-          "-f", "s16le", "-ar", str(SAMPLE_RATE), "-ac", "2", "-i", str(audio),
-          "-i", str(chapters),
-          "-map", "0:v", "-map", "1:a", "-map_metadata", "2", "-map_chapters", "2",
-          "-c:v", "copy", "-c:a", "aac", "-aac_coder", "fast", "-b:a", "160k",
-          str(joined)])
-    # copyfile, not copy: network shares often refuse permission changes.
-    shutil.copyfile(joined, output)
+    # Join straight into the destination (often a network share) so the video
+    # is only written once; the temporary name hides unfinished files.
+    partial = output.with_name(output.stem + ".partial.mp4")
+    try:
+        _run(["ffmpeg", "-v", "error", "-nostdin", "-y",
+              "-f", "concat", "-safe", "0", "-i", str(listing),
+              "-i", str(audio), "-i", str(chapters),
+              "-map", "0:v", "-map", "1:a", "-map_metadata", "2", "-map_chapters", "2",
+              "-c", "copy", str(partial)])
+        os.replace(partial, output)
+    finally:
+        partial.unlink(missing_ok=True)
     shutil.rmtree(work)

@@ -7,6 +7,7 @@ import re
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from fractions import Fraction
 from pathlib import Path
@@ -21,10 +22,16 @@ MAX_RATE = Fraction(30000, 1001)
 MODES = ("unique", "diff", "common")
 
 
+_last_status = 0.0
+
+
 def status(message, done=False):
+    """Live line on a terminal; otherwise a line at most every 10 seconds."""
+    global _last_status
     if sys.stderr.isatty():
         print(f"\r\033[K{message}", end="\n" if done else "", file=sys.stderr, flush=True)
-    elif done:
+    elif done or time.monotonic() - _last_status >= 10:
+        _last_status = time.monotonic()
         print(message, file=sys.stderr, flush=True)
 
 
@@ -154,18 +161,28 @@ def run(args):
     out = args.out or DEFAULT_OUTPUT / f"{safe_name(a.path)}__vs__{safe_name(b.path)}"
     out.mkdir(parents=True, exist_ok=True)
 
-    prints = []
-    for name, info in (("A", a), ("B", b)):
-        def progress(seconds, name=name, info=info):
-            status(f"fingerprinting {name}: {seconds:.0f}s / {info.duration:.0f}s")
+    def elapsed():
+        return f"[{time.monotonic() - started:.0f}s]"
 
-        prints.append(fingerprint_video(info, rate, args.cache, progress))
-        status(f"fingerprinted {name}: {len(prints[-1])} frames", done=True)
+    seen = {"A": 0.0, "B": 0.0}
+
+    def fingerprint(name, info):
+        def progress(seconds):
+            seen[name] = seconds
+            status(f"fingerprinting: A {seen['A']:.0f}s/{a.duration:.0f}s, "
+                   f"B {seen['B']:.0f}s/{b.duration:.0f}s")
+
+        result = fingerprint_video(info, rate, args.cache, progress)
+        status(f"fingerprinted {name}: {len(result)} frames {elapsed()}", done=True)
+        return result
+
+    with ThreadPoolExecutor(2) as pool:
+        prints = list(pool.map(fingerprint, ("A", "B"), (a, b)))
     n_a, n_b = len(prints[0]), len(prints[1])
 
     status("matching…")
     result = match.find_strips(*prints, float(rate), args.settings)
-    status(f"matched at {float(rate):.3f} fps", done=True)
+    status(f"matched at {float(rate):.3f} fps {elapsed()}", done=True)
 
     summary = describe(result, rate, n_a, n_b, Path(a.path).name, Path(b.path).name)
     (out / "report.txt").write_text(summary, encoding="utf-8-sig")
@@ -191,14 +208,17 @@ def run(args):
                     continue
                 if tracks is None:
                     status("decoding audio…")
-                    tracks = [render.extract_audio(info, temp / f"{n}.raw")
-                              for n, info in enumerate((a, b))]
+                    with ThreadPoolExecutor(2) as pool:
+                        tracks = list(pool.map(
+                            render.extract_audio, (a, b),
+                            (temp / "a.raw", temp / "b.raw")))
+                    status(f"decoded audio {elapsed()}", done=True)
 
                 def progress(done, total, mode=mode):
                     status(f"rendering {mode}.mp4: {done}/{total} chunks")
 
                 render.render(project, items, target, tracks, temp / mode, progress)
-                status(f"rendered {mode}.mp4", done=True)
+                status(f"rendered {mode}.mp4 {elapsed()}", done=True)
 
     print(f"Output: {out}   ({time.monotonic() - started:.0f}s)")
 
