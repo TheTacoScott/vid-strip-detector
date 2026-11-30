@@ -244,26 +244,27 @@ class Chunk:
     output: Path
 
 
-def _chunk_command(project: Project, chunk: Chunk, threads: int):
-    item, rate = chunk.item, project.rate
-    pane_w, pane_h = project.pane_width, project.pane_height
-    top, px = project.pane_top, project.px
-    width, height = project.size
-    duration = project.seconds(chunk.length)
+def pane_inputs(project: Project, item, offset: int, length: int, threads: int):
+    """ffmpeg inputs and filter chains producing the two panes as [v0] and [v1].
 
-    command = ["ffmpeg", "-v", "error", "-nostdin", "-y"]
-    chains = []
-    clocks = []
+    Covers `length` frames starting `offset` frames into a timeline item; a
+    paused side repeats the frame it is held on. Also returns (pane x, source
+    seconds) for each side that is playing.
+    """
+    rate = project.rate
+    pane_w, pane_h = project.pane_width, project.pane_height
+    duration = project.seconds(length)
+    inputs, chains, clocks = [], [], []
     for index, (name, info, start, frames) in enumerate((
             ("A", project.a, item.a_start, project.n_a),
             ("B", project.b, item.b_start, project.n_b))):
         playing = item.kind in (COMMON, ONLY_A if name == "A" else ONLY_B)
-        frame = start + chunk.offset if playing else start
+        frame = start + offset if playing else start
         frame = min(max(frame, 0), frames - 1)
         # Seek a hair early so rounding never skips the wanted frame.
         seek = max(0.0, info.video_offset + project.seconds(frame) - 0.002)
-        command += ["-threads", str(threads), "-ss", f"{seek:.6f}",
-                    "-t", f"{(duration if playing else 0) + 1:.6f}", "-i", info.path]
+        inputs += ["-threads", str(threads), "-ss", f"{seek:.6f}",
+                   "-t", f"{(duration if playing else 0) + 1:.6f}", "-i", info.path]
         steps = [f"fps=fps={rate}:start_time=0"]
         if not playing:
             steps.append("trim=end_frame=1")
@@ -281,6 +282,19 @@ def _chunk_command(project: Project, chunk: Chunk, threads: int):
             steps.append("loop=loop=-1:size=1:start=0")
         steps.append(f"setpts=N/({rate})/TB")
         chains.append(f"[{index}:V:0]{','.join(steps)}[v{index}]")
+    return inputs, chains, clocks
+
+
+def _chunk_command(project: Project, chunk: Chunk, threads: int):
+    item, rate = chunk.item, project.rate
+    pane_w, pane_h = project.pane_width, project.pane_height
+    top, px = project.pane_top, project.px
+    width, height = project.size
+    duration = project.seconds(chunk.length)
+
+    command = ["ffmpeg", "-v", "error", "-nostdin", "-y"]
+    inputs, chains, clocks = pane_inputs(project, item, chunk.offset, chunk.length, threads)
+    command += inputs
 
     command += ["-i", str(chunk.chrome)]
     graph = (f"[v0][v1]hstack,pad={width}:{height}:0:{top}[panes];"

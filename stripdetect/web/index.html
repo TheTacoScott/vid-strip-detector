@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>strip review</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main id="app">
+  <header id="banner">
+    <strong id="title">loading…</strong>
+    <span id="counter"></span>
+  </header>
+
+  <div class="sides labels">
+    <span class="a" id="name-a"></span>
+    <span class="b" id="name-b"></span>
+  </div>
+
+  <div id="stage">
+    <video id="video" playsinline></video>
+    <div class="pane a" id="pane-a"><div class="paused">❚❚ PAUSED<small>B has footage that A lacks</small></div></div>
+    <div class="pane b" id="pane-b"><div class="paused">❚❚ PAUSED<small>A has footage that B lacks</small></div></div>
+    <div id="spinner" hidden>rendering…</div>
+  </div>
+
+  <div class="sides clocks">
+    <span><output id="clock-a"></output><small id="range-a"></small></span>
+    <span><output id="clock-b"></output><small id="range-b"></small></span>
+  </div>
+
+  <div class="bar" data-side="a"><b class="a">A</b><div class="track" id="track-a"><canvas></canvas><i class="frame"></i><i class="head"></i></div></div>
+  <div class="bar" data-side="b"><b class="b">B</b><div class="track" id="track-b"><canvas></canvas><i class="frame"></i><i class="head"></i></div></div>
+
+  <div class="bar overview">
+    <b></b>
+    <div id="minimap" title="drag to scroll the zoomed timeline"><canvas></canvas><i></i></div>
+  </div>
+
+  <nav id="controls">
+    <button id="previous" title="p">⏮ difference</button>
+    <button id="play" title="space">▶ play</button>
+    <button id="next" title="n">difference ⏭</button>
+    <span class="group">audio
+      <button data-audio="a" title="1">A</button>
+      <button data-audio="both" title="2" class="on">both</button>
+      <button data-audio="b" title="3">B</button>
+    </span>
+    <label class="group">speed
+      <select id="speed">
+        <option>0.25</option><option>0.5</option><option selected>1</option>
+        <option>1.5</option><option>2</option><option>3</option>
+      </select>
+    </label>
+    <span class="group">timeline
+      <button id="zoom-out" title="-">−</button>
+      <button id="zoom-in" title="+">+</button>
+      <button id="zoom-fit" title="0">fit</button>
+      <output id="zoom-level"></output>
+    </span>
+    <button id="fullscreen" title="f">full screen</button>
+    <span id="status"></span>
+  </nav>
+  <p class="help">space play/pause · ←/→ 5s (shift 30s) · , . one frame · p/n previous/next difference · 1 2 3 audio · f full screen · click or drag a bar to jump · on a bar: wheel zooms, shift+wheel scrolls (+ − 0 too)</p>
+
+  <ol id="differences"></ol>
+</main>
+<script src="app.js"></script>
+</body>
+</html>

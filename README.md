@@ -29,6 +29,25 @@ use another parent directory, or `--out` to name the exact directory.
 | `timings.txt`  | Time spent in each phase and step (also printed at the end)   |
 | `stats.yaml`   | Inputs, match results, outputs and timings                    |
 
+## Reviewing in a browser
+
+    python3 -m stripdetect ORIGINAL.mp4 COPY.mp4 --render none
+    python3 -m stripdetect.serve stripdetect-output/ORIGINAL__vs__COPY --host 0.0.0.0
+
+Then open `http://<this machine>:8765/` in Chrome. Nothing is rendered up front:
+the two videos are transcoded side by side in 2 second segments as you watch or
+jump around, a few segments ahead, and cached in
+`~/.cache/stripdetect/segments`. The page draws the overlays, timeline bars and
+list of differences.
+
+* space play/pause, left/right 5 s (with shift 30 s), `,` `.` one frame
+* `p` / `n` previous / next difference
+* `1` `2` `3` listen to A, both (A left, B right) or B
+* `f` full screen; click or drag either timeline bar to jump
+
+There is no authentication. Without `--host` the server is only reachable from
+the machine it runs on.
+
 ## Reading diff.mp4
 
 * A is on the left (audio in the left channel), B on the right (right channel).
