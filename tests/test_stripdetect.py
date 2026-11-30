@@ -8,13 +8,15 @@ import tempfile
 import unittest
 from fractions import Fraction
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
+import yaml
 from scipy.ndimage import zoom
 
-from stripdetect import cli, match, render, timeline
+from stripdetect import cli, match, render, stats, timeline
 from stripdetect.fingerprint import fingerprint_video
-from stripdetect.media import probe
+from stripdetect.media import MediaError, probe
 
 FPS = 30
 WIDTH, HEIGHT = 320, 180
@@ -159,8 +161,32 @@ class EndToEnd(unittest.TestCase):
                          "--out", str(out), "--cache", str(self.dir / "cache"),
                          "--render", "unique"])
         self.assertEqual(code, 0)
-        for name in ("report.txt", "report.json", "overview.png", "unique.mp4"):
+        for name in ("report.txt", "report.json", "overview.png", "unique.mp4",
+                     "timings.txt", "stats.yaml"):
             self.assertTrue((out / name).exists(), name)
+
+        data = yaml.safe_load((out / "stats.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(data["results"]["common_strips"], 4)
+        self.assertAlmostEqual(data["results"]["b"]["unique_seconds"], 3, delta=0.2)
+        self.assertEqual(data["results"]["a"]["unique_strips"], 0)
+        self.assertIn("unique.mp4", data["outputs"])
+        self.assertEqual(data["timings_seconds"]["name"], "total")
+
+
+class Yaml(unittest.TestCase):
+    def test_nested_values_round_trip(self):
+        value = {"a": [{"name": "x: [y] #z", "n": 1, "steps": [{"w": 0.5}]}, "s"],
+                 "empty": {}, "none": None, "flag": True, "list": []}
+        self.assertEqual(yaml.safe_load(stats.to_yaml(value)), value)
+
+
+class Retries(unittest.TestCase):
+    def test_failing_command_is_retried_then_reported(self):
+        with mock.patch.object(render.time, "sleep") as sleep:
+            with self.assertRaises(MediaError):
+                render._run(["ffmpeg", "-v", "error", "-i", "/nonexistent",
+                             "-f", "null", "-"], attempts=3)
+        self.assertEqual(sleep.call_count, 2)
 
 
 if __name__ == "__main__":

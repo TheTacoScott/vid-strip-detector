@@ -18,6 +18,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .fingerprint import Fingerprints
+from .metrics import Metrics
 
 
 @dataclass
@@ -231,21 +232,28 @@ def _unique(covered, flat, min_len):
 
 
 def find_strips(a: Fingerprints, b: Fingerprints, rate: float,
-                cfg: Settings = None) -> Result:
+                cfg: Settings = None, metrics: Metrics = None) -> Result:
     cfg = cfg or Settings()
+    metrics = metrics or Metrics()
     min_len = max(2, round(cfg.min_strip * rate))
     max_gap = round(cfg.max_gap * rate)
     min_unique = max(1, round(cfg.min_unique * rate))
     stride = max(1, round(rate / cfg.seeds_per_second))
     separation = max(1, round(rate))
 
-    votes = _seed_votes(a, b, stride, separation, cfg)
-    for offset, count in _seed_votes(b, a, stride, separation, cfg).items():
-        votes[-offset] += count
+    with metrics.step("match", "seed search") as step:
+        votes = _seed_votes(a, b, stride, separation, cfg)
+        for offset, count in _seed_votes(b, a, stride, separation, cfg).items():
+            votes[-offset] += count
     offsets = [o for o, count in votes.most_common(cfg.max_offsets) if count >= 2]
+    step.note = f"{len(offsets)} offsets to check"
 
-    candidates = _candidates(a, b, offsets, min_len, max_gap, cfg)
-    strips, covered_a, covered_b = _select(candidates, len(a), len(b), min_len)
+    with metrics.step("match", "verify offsets") as step:
+        candidates = _candidates(a, b, offsets, min_len, max_gap, cfg)
+    step.note = f"{len(candidates)} candidate runs"
+    with metrics.step("match", "select strips") as step:
+        strips, covered_a, covered_b = _select(candidates, len(a), len(b), min_len)
+    step.note = f"{len(strips)} strips kept"
     return Result(
         strips=strips,
         only_a=_unique(covered_a, a.flat, min_unique),

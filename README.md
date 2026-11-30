@@ -26,6 +26,8 @@ use another parent directory, or `--out` to name the exact directory.
 | `overview.png` | One timeline bar per video: shared vs. unique                 |
 | `report.txt`   | Timestamps of every unique and shared strip                   |
 | `report.json`  | The same, machine readable                                    |
+| `timings.txt`  | Time spent in each phase and step (also printed at the end)   |
+| `stats.yaml`   | Inputs, match results, outputs and timings                    |
 
 ## Reading diff.mp4
 
@@ -75,3 +77,5 @@ Fingerprints are cached in `~/.cache/stripdetect`.
 ## Tests
 
     python3 -m unittest discover tests
+
+The tests also need PyYAML.

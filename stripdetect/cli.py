@@ -12,9 +12,10 @@ from dataclasses import asdict
 from fractions import Fraction
 from pathlib import Path
 
-from . import match, render, timeline
+from . import match, render, stats, timeline
 from .fingerprint import fingerprint_video
 from .media import MediaError, probe
+from .metrics import Metrics
 
 DEFAULT_OUTPUT = Path(os.environ.get("STRIPDETECT_OUTPUT") or "stripdetect-output")
 DEFAULT_CACHE = Path.home() / ".cache" / "stripdetect"
@@ -155,8 +156,10 @@ def parse_args(argv):
 
 
 def run(args):
-    started = time.monotonic()
-    a, b = probe(args.a), probe(args.b)
+    metrics = Metrics()
+    started = metrics.started
+    with metrics.step("probe inputs"):
+        a, b = probe(args.a), probe(args.b)
     rate = analysis_rate(a, b, args.fps)
     out = args.out or DEFAULT_OUTPUT / f"{safe_name(a.path)}__vs__{safe_name(b.path)}"
     out.mkdir(parents=True, exist_ok=True)
@@ -172,26 +175,35 @@ def run(args):
             status(f"fingerprinting: A {seen['A']:.0f}s/{a.duration:.0f}s, "
                    f"B {seen['B']:.0f}s/{b.duration:.0f}s")
 
-        result = fingerprint_video(info, rate, args.cache, progress)
+        path = ("fingerprint", f"video {name}")
+        with metrics.step(*path) as step:
+            result = fingerprint_video(info, rate, args.cache, progress, metrics, path)
+        step.media = len(result) / float(rate)
         status(f"fingerprinted {name}: {len(result)} frames {elapsed()}", done=True)
         return result
 
-    with ThreadPoolExecutor(2) as pool:
+    for name in "AB":
+        metrics.get("fingerprint", f"video {name}")
+    with metrics.step("fingerprint") as phase, ThreadPoolExecutor(2) as pool:
         prints = list(pool.map(fingerprint, ("A", "B"), (a, b)))
+    phase.media = sum(len(p) for p in prints) / float(rate)
     n_a, n_b = len(prints[0]), len(prints[1])
 
     status("matching…")
-    result = match.find_strips(*prints, float(rate), args.settings)
+    with metrics.step("match"):
+        result = match.find_strips(*prints, float(rate), args.settings, metrics)
     status(f"matched at {float(rate):.3f} fps {elapsed()}", done=True)
 
-    summary = describe(result, rate, n_a, n_b, Path(a.path).name, Path(b.path).name)
-    (out / "report.txt").write_text(summary, encoding="utf-8-sig")
-    (out / "report.json").write_text(json.dumps(
-        to_json(result, rate, a, b, n_a, n_b, args.settings), indent=2))
-    project = render.Project(a, b, rate, n_a, n_b, result, args.pane_width)
-    render.save_overview(project, out / "overview.png")
+    with metrics.step("write reports and overview"):
+        summary = describe(result, rate, n_a, n_b, Path(a.path).name, Path(b.path).name)
+        (out / "report.txt").write_text(summary, encoding="utf-8-sig")
+        (out / "report.json").write_text(json.dumps(
+            to_json(result, rate, a, b, n_a, n_b, args.settings), indent=2))
+        project = render.Project(a, b, rate, n_a, n_b, result, args.pane_width)
+        render.save_overview(project, out / "overview.png")
     print(summary)
 
+    rendered = []
     if args.modes:
         walk = timeline.build_timeline(
             result, n_a, n_b,
@@ -208,18 +220,29 @@ def run(args):
                     continue
                 if tracks is None:
                     status("decoding audio…")
-                    with ThreadPoolExecutor(2) as pool:
+                    steps = [metrics.get("decode audio", f"video {n}") for n in "AB"]
+                    with metrics.step("decode audio"), ThreadPoolExecutor(2) as pool:
                         tracks = list(pool.map(
                             render.extract_audio, (a, b),
-                            (temp / "a.raw", temp / "b.raw")))
+                            (temp / "a.raw", temp / "b.raw"), steps))
                     status(f"decoded audio {elapsed()}", done=True)
 
                 def progress(done, total, mode=mode):
                     status(f"rendering {mode}.mp4: {done}/{total} chunks")
 
-                render.render(project, items, target, tracks, temp / mode, progress)
+                with metrics.step(f"render {target.name}"):
+                    render.render(project, items, target, tracks, temp / mode,
+                                  progress, metrics)
                 status(f"rendered {mode}.mp4 {elapsed()}", done=True)
+                rendered.append(target)
 
+    metrics.finish()
+    timings = metrics.report()
+    (out / "timings.txt").write_text(timings, encoding="utf-8-sig")
+    (out / "stats.yaml").write_text(stats.to_yaml(stats.collect(
+        a, b, n_a, n_b, rate, result, asdict(args.settings), rendered, metrics)),
+        encoding="utf-8")
+    print(timings)
     print(f"Output: {out}   ({time.monotonic() - started:.0f}s)")
 
 

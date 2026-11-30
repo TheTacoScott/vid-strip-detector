@@ -10,7 +10,7 @@ paused side is silent.
 
 import os
 import shutil
-import subprocess
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from fractions import Fraction
@@ -20,6 +20,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from .media import MediaError, VideoInfo
+from .metrics import Metrics, Step, run_measured
 from .timeline import COMMON, ONLY_A, ONLY_B
 
 SAMPLE_RATE = 48000
@@ -32,6 +33,7 @@ COMMON_COLOUR = (95, 100, 110)
 A_COLOUR = (255, 140, 20)
 B_COLOUR = (40, 160, 255)
 IGNORED_COLOUR = (45, 45, 50)
+OUTLINE_ALPHA = 140  # the playing-side outline lets the picture show through
 
 HEADER = 56
 LABELS = 28
@@ -200,7 +202,7 @@ def draw_chrome(project: Project, item, number: int, total: int):
                       font=font(px(13), MONO), fill=MUTED, anchor="rm")
             if item.kind != COMMON:
                 draw.rectangle([x, top, x + pane_w - 1, top + pane_h - 1],
-                               outline=side_colour + (255,), width=px(6))
+                               outline=side_colour + (OUTLINE_ALPHA,), width=px(2))
         else:
             draw.rectangle([x, top, x + pane_w - 1, top + pane_h - 1],
                            fill=(0, 0, 0, 165))
@@ -323,19 +325,40 @@ def _chunk_command(project: Project, chunk: Chunk, threads: int):
     return command
 
 
-def _run(command):
-    result = subprocess.run(command, capture_output=True, text=True, errors="replace")
-    if result.returncode != 0:
-        raise MediaError(f"ffmpeg failed:\n{result.stderr.strip()[-3000:]}")
+def _run(command, attempts=1):
+    """Run ffmpeg; return (CPU seconds, retries needed)."""
+    spent = 0.0
+    for attempt in range(attempts):
+        code, errors, cpu = run_measured(command)
+        spent += cpu
+        if code == 0:
+            return spent, attempt
+        if attempt + 1 < attempts:
+            time.sleep(2 * (attempt + 1))
+    raise MediaError(f"ffmpeg failed:\n{errors.strip()[-3000:]}")
 
 
-def extract_audio(info: VideoInfo, path: Path):
+# Network shares occasionally fail a read ("Device or resource busy").
+ATTEMPTS = 3
+
+
+def _run_chunk(command):
+    start = time.monotonic()
+    cpu, retries = _run(command, ATTEMPTS)
+    return time.monotonic() - start, cpu, retries
+
+
+def extract_audio(info: VideoInfo, path: Path, step=None):
     """Decode a whole audio track to raw mono samples on disk."""
+    start = time.monotonic()
     if not info.has_audio:
         return np.zeros(0, np.int16)
-    _run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", info.path,
-          "-map", "0:a:0", "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE),
-          "-af", "aresample=async=1", "-f", "s16le", str(path)])
+    cpu, _ = _run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", info.path,
+                   "-map", "0:a:0", "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE),
+                   "-af", "aresample=async=1", "-f", "s16le", str(path)], ATTEMPTS)
+    if step:
+        step.wall, step.cpu = time.monotonic() - start, cpu
+        step.media = info.duration
     if path.stat().st_size == 0:
         return np.zeros(0, np.int16)
     return np.memmap(path, np.int16, mode="r")
@@ -389,48 +412,84 @@ def write_chapters(project: Project, items, path: Path):
     path.write_text("\n".join(lines) + "\n")
 
 
-def encode_audio(project: Project, items, tracks, work: Path) -> Path:
+def encode_audio(project: Project, items, tracks, work: Path, metrics, phase) -> Path:
     raw = work / "audio.raw"
-    write_audio(project, items, tracks, raw)
+    with metrics.step(phase, "mix audio (during encode, python)"):
+        write_audio(project, items, tracks, raw)
     encoded = work / "audio.m4a"
-    _run(["ffmpeg", "-v", "error", "-nostdin", "-y",
-          "-f", "s16le", "-ar", str(SAMPLE_RATE), "-ac", "2", "-i", str(raw),
-          "-c:a", "aac", "-aac_coder", "fast", "-b:a", "160k", str(encoded)])
+    with metrics.step(phase, "compress audio (during encode)") as step:
+        step.cpu, _ = _run([
+            "ffmpeg", "-v", "error", "-nostdin", "-y",
+            "-f", "s16le", "-ar", str(SAMPLE_RATE), "-ac", "2", "-i", str(raw),
+            "-c:a", "aac", "-aac_coder", "fast", "-b:a", "160k", str(encoded)])
     return encoded
 
 
-def render(project: Project, items, output: Path, tracks, work: Path, progress=None):
+def _chunk_metrics(project, chunks, results, encode, workers, threads):
+    """Summarise chunk timings, split by how many videos each chunk decodes."""
+    encode.cpu = sum(cpu for _, cpu, _ in results.values())
+    encode.media = project.seconds(sum(c.length for c in chunks))
+    retries = sum(r for _, _, r in results.values())
+    busy = 100 * encode.cpu / (encode.wall * (os.cpu_count() or 1))
+    encode.note = (f"{len(chunks)} chunks, {workers} at once x {threads} threads, "
+                   f"cores {busy:.0f}% busy" + (f", {retries} retries" if retries else ""))
+    for name, wanted in (("chunks with both playing", True),
+                         ("chunks with one side paused", False)):
+        picked = [n for n, c in enumerate(chunks) if (c.item.kind == COMMON) == wanted]
+        if not picked:
+            continue
+        child = encode.children.setdefault(name, Step(name))
+        video = project.seconds(sum(chunks[n].length for n in picked))
+        wall = sum(results[n][0] for n in picked)
+        child.cpu = sum(results[n][1] for n in picked)
+        child.note = (f"{len(picked)} chunks, {video:.0f}s video; per video second: "
+                      f"{child.cpu / video:.2f} CPU-s, {wall / video:.2f}s of one worker")
+
+
+def render(project: Project, items, output: Path, tracks, work: Path, progress=None,
+           metrics: Metrics = None):
     """Render timeline items to an MP4 at `output`, using `work` for scratch."""
+    metrics = metrics or Metrics()
+    phase = f"render {output.name}"
+    total_seconds = project.seconds(sum(item.length for item in items))
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
     chunk_frames = max(1, round(CHUNK_SECONDS * float(project.rate)))
     chunks = []
-    for number, item in enumerate(items, 1):
-        image, scale, playheads = draw_chrome(project, item, number, len(items))
-        chrome = work / f"chrome{number:05d}.png"
-        image.save(chrome, compress_level=1)
-        for offset in range(0, item.length, chunk_frames):
-            chunks.append(Chunk(
-                item, chrome, scale, playheads, offset,
-                min(chunk_frames, item.length - offset),
-                work / f"chunk{len(chunks):06d}.mp4"))
+    with metrics.step(phase, "draw overlay artwork (python)") as step:
+        for number, item in enumerate(items, 1):
+            image, scale, playheads = draw_chrome(project, item, number, len(items))
+            chrome = work / f"chrome{number:05d}.png"
+            image.save(chrome, compress_level=1)
+            for offset in range(0, item.length, chunk_frames):
+                chunks.append(Chunk(
+                    item, chrome, scale, playheads, offset,
+                    min(chunk_frames, item.length - offset),
+                    work / f"chunk{len(chunks):06d}.mp4"))
+
+    step.note = f"{len(items)} images"
 
     cores = os.cpu_count() or 4
     workers = max(1, min(cores // 2, len(chunks)))
     threads = max(1, cores // workers)
     # The audio is encoded alongside the video rather than after it.
+    encode = metrics.get(phase, "encode video chunks")
+    results = {}
     with ThreadPoolExecutor(1) as side, ThreadPoolExecutor(workers) as pool:
-        audio = side.submit(encode_audio, project, items, tracks, work)
-        futures = [pool.submit(_run, _chunk_command(project, c, threads)) for c in chunks]
-        try:
-            for done, future in enumerate(as_completed(futures), 1):
-                future.result()
-                if progress:
-                    progress(done, len(chunks))
-        except BaseException:
-            pool.shutdown(cancel_futures=True)
-            raise
+        audio = side.submit(encode_audio, project, items, tracks, work, metrics, phase)
+        with metrics.step(phase, encode.name):
+            futures = {pool.submit(_run_chunk, _chunk_command(project, c, threads)): n
+                       for n, c in enumerate(chunks)}
+            try:
+                for done, future in enumerate(as_completed(futures), 1):
+                    results[futures[future]] = future.result()
+                    if progress:
+                        progress(done, len(chunks))
+            except BaseException:
+                pool.shutdown(cancel_futures=True)
+                raise
         audio = audio.result()
+    _chunk_metrics(project, chunks, results, encode, workers, threads)
 
     listing = work / "chunks.txt"
     listing.write_text("".join(f"file '{c.output.name}'\n" for c in chunks))
@@ -440,12 +499,17 @@ def render(project: Project, items, output: Path, tracks, work: Path, progress=N
     # is only written once; the temporary name hides unfinished files.
     partial = output.with_name(output.stem + ".partial.mp4")
     try:
-        _run(["ffmpeg", "-v", "error", "-nostdin", "-y",
-              "-f", "concat", "-safe", "0", "-i", str(listing),
-              "-i", str(audio), "-i", str(chapters),
-              "-map", "0:v", "-map", "1:a", "-map_metadata", "2", "-map_chapters", "2",
-              "-c", "copy", str(partial)])
-        os.replace(partial, output)
+        with metrics.step(phase, "join and write to destination") as step:
+            step.cpu, _ = _run([
+                "ffmpeg", "-v", "error", "-nostdin", "-y",
+                "-f", "concat", "-safe", "0", "-i", str(listing),
+                "-i", str(audio), "-i", str(chapters),
+                "-map", "0:v", "-map", "1:a", "-map_metadata", "2",
+                "-map_chapters", "2", "-c", "copy", str(partial)])
+            os.replace(partial, output)
+        size = output.stat().st_size / 1e6
+        step.note = f"{size:.0f} MB, {size / max(step.wall, 1e-3):.0f} MB/s"
     finally:
         partial.unlink(missing_ok=True)
     shutil.rmtree(work)
+    metrics.get(phase).media = total_seconds

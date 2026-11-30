@@ -20,6 +20,7 @@ import numpy as np
 from scipy.fft import dctn
 
 from .media import MediaError, VideoInfo
+from .metrics import Metrics, wait_measured
 
 DECODE_SIZE = 64
 THUMB_SIZE = 32
@@ -67,7 +68,7 @@ def _concat(parts):
     ))
 
 
-def _decode(info: VideoInfo, rate: Fraction, progress=None) -> Fingerprints:
+def _decode(info: VideoInfo, rate: Fraction, progress, metrics, path) -> Fingerprints:
     command = [
         "ffmpeg", "-v", "error", "-nostdin", "-i", info.path,
         "-map", "0:V:0", "-an", "-sn",
@@ -78,19 +79,24 @@ def _decode(info: VideoInfo, rate: Fraction, progress=None) -> Fingerprints:
     frame_bytes = DECODE_SIZE * DECODE_SIZE
     parts = []
     done = 0
+    waiting = metrics.get(*path, "waiting on ffmpeg (read + decode)")
+    hashing = metrics.get(*path, "hashing frames (python)")
     with tempfile.TemporaryFile() as errors:
         with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=errors) as proc:
             while True:
-                data = proc.stdout.read(frame_bytes * CHUNK)
+                with metrics.step(*path, waiting.name):
+                    data = proc.stdout.read(frame_bytes * CHUNK)
                 count = len(data) // frame_bytes
                 if count == 0:
                     break
                 frames = np.frombuffer(data, np.uint8, count * frame_bytes)
-                parts.append(fingerprint_frames(
-                    frames.reshape(count, DECODE_SIZE, DECODE_SIZE)))
+                with metrics.step(*path, hashing.name):
+                    parts.append(fingerprint_frames(
+                        frames.reshape(count, DECODE_SIZE, DECODE_SIZE)))
                 done += count
                 if progress:
                     progress(done / float(rate))
+            waiting.cpu = wait_measured(proc)
         if proc.returncode != 0:
             errors.seek(0)
             raise MediaError(
@@ -101,17 +107,19 @@ def _decode(info: VideoInfo, rate: Fraction, progress=None) -> Fingerprints:
 
 
 def fingerprint_video(info: VideoInfo, rate: Fraction, cache_dir=None,
-                      progress=None) -> Fingerprints:
+                      progress=None, metrics=None, path=("fingerprint",)) -> Fingerprints:
+    metrics = metrics or Metrics()
     cache_file = None
     if cache_dir:
         stat = Path(info.path).stat()
         key = f"{CACHE_VERSION}|{info.path}|{stat.st_size}|{stat.st_mtime_ns}|{rate}"
         cache_file = Path(cache_dir) / (hashlib.sha1(key.encode()).hexdigest() + ".npz")
         if cache_file.exists():
+            metrics.get(*path).note = "from cache"
             with np.load(cache_file) as data:
                 return Fingerprints(data["hashes"], data["thumbs"],
                                     data["means"], data["flat"])
-    result = _decode(info, rate, progress)
+    result = _decode(info, rate, progress, metrics, path)
     if cache_file:
         cache_file.parent.mkdir(parents=True, exist_ok=True)
         np.savez(cache_file, hashes=result.hashes, thumbs=result.thumbs,
