@@ -42,7 +42,9 @@ class Served(unittest.TestCase):
                          "--cache", str(d / "cache"), "--render", "none"]) == 0
         cls.review = serve.Review(d / "out", 320)
         cls.renderer = serve.Renderer(cls.review, d / "segments")
-        cls.server = serve.make_server(cls.review, cls.renderer, "127.0.0.1", 0)
+        session = serve.Session()
+        session.ready(cls.review, cls.renderer)
+        cls.server = serve.make_server(session, "127.0.0.1", 0)
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
         cls.url = f"http://127.0.0.1:{cls.server.server_port}/"
 
@@ -179,6 +181,94 @@ class Served(unittest.TestCase):
         browser.wait_for("document.getElementById('clock-a').textContent"
                          ".startsWith('00:00:20')")
         self.assertEqual(browser.errors, [])
+
+
+class AnalyseOnStart(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        d = self.dir = Path(self.temp.name)
+        write_video(d / "a.mp4", [scene(1, 6)])
+        write_video(d / "b.mp4", [scene(1, 6), scene(4, 4)])
+        self.session = serve.Session((d / "a.mp4", d / "b.mp4"))
+        self.addCleanup(self.session.close)
+        server = serve.make_server(self.session, "127.0.0.1", 0)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.url = f"http://127.0.0.1:{server.server_port}/"
+
+    def prepare(self, a="a.mp4"):
+        self.session.prepare(
+            [str(self.dir / a), str(self.dir / "b.mp4")], self.dir / "out", 320,
+            self.dir / "segments", self.dir / "fingerprints")
+
+    def status(self):
+        with urllib.request.urlopen(self.url + "status.json", timeout=10) as reply:
+            return json.load(reply)
+
+    def test_nothing_to_review_until_analysed(self):
+        self.assertEqual(self.status()["state"], "analysing")
+        for path in ("timeline.json", "segment/0.mp4"):
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                urllib.request.urlopen(self.url + path, timeout=10)
+            self.assertEqual(caught.exception.code, 503)
+        self.prepare()
+        status = self.status()
+        self.assertEqual((status["state"], status["a"], status["b"]),
+                         ("ready", 1.0, 1.0))
+        self.assertTrue((self.dir / "out" / "report.json").exists())
+
+    def test_failure_is_reported(self):
+        self.prepare("missing.mp4")
+        status = self.status()
+        self.assertEqual(status["state"], "error")
+        self.assertIn("missing.mp4", status["message"])
+
+    @unittest.skipUnless(chrome.BINARY, "needs Chrome")
+    def test_page_sleeps_then_wakes(self):
+        browser = chrome.Chrome(1600, 1000)
+        self.addCleanup(browser.close)
+        browser.open(self.url)
+        asleep = "document.getElementById('app').classList.contains('asleep')"
+        self.session.notify("fingerprint", "a", 0.4)
+        browser.wait_for("document.getElementById('title') && "
+                         "document.getElementById('title').textContent === 'ANALYSING'")
+        browser.wait_for("document.querySelector('#track-a .progress')"
+                         ".dataset.label === 'reading video 40%'")
+        # Asleep: the bars ignore the pointer and keys do nothing.
+        self.assertTrue(browser.run(asleep))
+        self.assertEqual(browser.run(
+            "getComputedStyle(document.querySelector('.bar')).pointerEvents"), "none")
+        self.assertFalse(browser.run("Boolean(document.getElementById('video').src)"))
+        self.assertLessEqual(browser.run(
+            "Math.max(...[...document.querySelectorAll('.bar')]"
+            ".map(e => e.getBoundingClientRect().bottom))"), 1000)
+
+        self.prepare()
+        browser.wait_for(f"!{asleep} && document.getElementById('video').readyState >= 3")
+        self.assertEqual(browser.errors, [])
+
+        # The server comes back with other videos: say so, and do not carry on.
+        video = "document.getElementById('video')"
+        dialog = "document.getElementById('changed')"
+        self.assertFalse(browser.run(f"{dialog}.open"))
+        browser.run(f"{video}.play()")
+        self.session.instance = "restarted"
+        self.session._status.update(videos="other", names={"a": "c.mp4", "b": "d.mp4"})
+        browser.wait_for(f"{dialog}.open")
+        self.assertTrue(browser.run(f"{video}.paused"))
+        text = browser.run(f"{dialog}.textContent")
+        self.assertIn("VIDEOS HAVE CHANGED", text)
+        self.assertIn("c.mp4", text)
+        for kind in ("keyDown", "keyUp"):
+            browser.send("Input.dispatchKeyEvent", type=kind, key="Escape",
+                         code="Escape", windowsVirtualKeyCode=27)
+        self.assertTrue(browser.run(f"{dialog}.open"))
+
+        browser.run("window.stale = true, document.getElementById('reload').click()")
+        browser.wait_for(f"!window.stale && document.getElementById('app') && !{asleep}")
+        self.assertFalse(browser.run(f"{dialog}.open"))
 
 
 if __name__ == "__main__":

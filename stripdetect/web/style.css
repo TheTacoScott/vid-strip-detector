@@ -43,7 +43,8 @@ html, body { height: 100%; overflow: hidden; }
 .labels { font-weight: 600; font-size: 14px; }
 
 #stage { position: relative; background: #000; aspect-ratio: var(--aspect, 3.55); }
-#video { display: block; width: 100%; height: 100%; }
+/* Out of flow, so that an empty video cannot impose its own shape on the stage. */
+#video { position: absolute; inset: 0; width: 100%; height: 100%; }
 
 .pane {
   position: absolute;
@@ -71,6 +72,86 @@ html, body { height: 100%; overflow: hidden; }
 .pane .paused small { display: block; font-size: 16px; }
 .pane.held .paused { display: grid; }
 #pane-b { box-shadow: -1px 0 0 #fff; }
+
+/* Until the analysis is done everything is dimmed and inert, apart from the
+   progress shown over the picture and filling the two bars. */
+#analysis { display: none; }
+.asleep #analysis {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  position: absolute;
+  inset: 0;
+  text-align: center;
+}
+.asleep .pane, .asleep #minimap i { display: none; }
+#analysis strong { font-size: 40px; letter-spacing: 0.08em; }
+#analysis small { color: var(--muted); font-size: 16px; }
+.pulse {
+  width: 56px;
+  height: 56px;
+  border: 6px solid #333;
+  border-top-color: var(--text);
+  border-radius: 50%;
+  animation: spin 1s linear infinite;
+}
+@keyframes spin { to { rotate: 360deg; } }
+#analysis.failed .pulse { display: none; }
+#analysis.failed strong { color: #ff6060; }
+#analysis.failed small { max-width: 80%; white-space: pre-wrap; }
+
+.asleep .bar, .asleep #controls, .asleep .help, .asleep #differences { pointer-events: none; }
+.asleep #controls, .asleep .help, .asleep .clocks, .asleep .overview { opacity: 0.3; }
+.asleep #controls button, .asleep #controls select { cursor: default; }
+.track .progress { display: none; }
+.asleep .track { background: #222226; overflow: hidden; }
+.asleep .track canvas, .asleep .track .frame, .asleep .track .head { visibility: hidden; }
+.asleep .track .progress {
+  display: block;
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 0;
+  background: var(--common);
+  transition: width 0.5s linear;
+}
+.asleep .track .progress::after {
+  content: attr(data-label);
+  position: absolute;
+  left: 8px;
+  top: 5px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.awake { animation: wake 0.9s ease-out; }
+@keyframes wake { from { filter: brightness(2.2); } to { filter: none; } }
+
+#changed {
+  max-width: min(90vw, 900px);
+  padding: 28px 40px;
+  border: 3px solid var(--a);
+  border-radius: 10px;
+  background: #1c1c22;
+  color: var(--text);
+  text-align: center;
+  overflow-wrap: anywhere;
+  box-shadow: 0 0 60px rgb(0 0 0 / 80%);
+}
+#changed::backdrop { background: rgb(0 0 0 / 78%); }
+#changed strong { font-size: 32px; letter-spacing: 0.04em; }
+#changed p { margin: 12px 0; }
+#reload {
+  margin-top: 8px;
+  padding: 12px 48px;
+  border: 0;
+  background: var(--b);
+  color: #000;
+  font-size: 22px;
+  font-weight: 700;
+}
+#reload:hover { background: #6ab9ff; }
 
 #spinner {
   position: absolute;

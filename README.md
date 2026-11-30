@@ -31,10 +31,12 @@ use another parent directory, or `--out` to name the exact directory.
 
 ## Reviewing in a browser
 
-    python3 -m stripdetect ORIGINAL.mp4 COPY.mp4 --render none
-    python3 -m stripdetect.serve stripdetect-output/ORIGINAL__vs__COPY --host 0.0.0.0
+    python3 -m stripdetect.serve ORIGINAL.mp4 COPY.mp4 --host 0.0.0.0
 
-Then open `http://<this machine>:8765/` in Chrome. Nothing is rendered up front:
+Then open `http://<this machine>:8765/` in Chrome. The page shows the analysis
+progressing and unlocks when it is done. To compare other videos, restart the
+server with them; an open page notices and asks you to reload. An output directory from an
+earlier run can be given instead of two videos. Nothing is rendered up front:
 the two videos are transcoded side by side in 2 second segments as you watch or
 jump around, a few segments ahead, and cached in
 `~/.cache/stripdetect/segments`. The page draws the overlays, timeline bars and

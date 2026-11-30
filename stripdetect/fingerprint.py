@@ -122,6 +122,9 @@ def fingerprint_video(info: VideoInfo, rate: Fraction, cache_dir=None,
     result = _decode(info, rate, progress, metrics, path)
     if cache_file:
         cache_file.parent.mkdir(parents=True, exist_ok=True)
-        np.savez(cache_file, hashes=result.hashes, thumbs=result.thumbs,
+        # Write then rename: an interrupted run must not leave half a file.
+        partial = cache_file.with_suffix(".partial.npz")
+        np.savez(partial, hashes=result.hashes, thumbs=result.thumbs,
                  means=result.means, flat=result.flat)
+        partial.replace(cache_file)
     return result

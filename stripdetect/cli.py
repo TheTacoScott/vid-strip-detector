@@ -155,7 +155,13 @@ def parse_args(argv):
     return args
 
 
-def run(args):
+def run(args, notify=None):
+    """Analyse (and render) one pair; returns the output directory.
+
+    `notify(stage, side=None, fraction=None)` is told about progress, with
+    stage "fingerprint" (per side "a" or "b") then "match".
+    """
+    notify = notify or (lambda *args, **kwargs: None)
     metrics = Metrics()
     started = metrics.started
     with metrics.step("probe inputs"):
@@ -172,6 +178,8 @@ def run(args):
     def fingerprint(name, info):
         def progress(seconds):
             seen[name] = seconds
+            notify("fingerprint", name.lower(),
+                   min(seconds / max(info.duration, 1e-9), 1.0))
             status(f"fingerprinting: A {seen['A']:.0f}s/{a.duration:.0f}s, "
                    f"B {seen['B']:.0f}s/{b.duration:.0f}s")
 
@@ -179,6 +187,7 @@ def run(args):
         with metrics.step(*path) as step:
             result = fingerprint_video(info, rate, args.cache, progress, metrics, path)
         step.media = len(result) / float(rate)
+        notify("fingerprint", name.lower(), 1.0)
         status(f"fingerprinted {name}: {len(result)} frames {elapsed()}", done=True)
         return result
 
@@ -190,6 +199,7 @@ def run(args):
     n_a, n_b = len(prints[0]), len(prints[1])
 
     status("matching…")
+    notify("match")
     with metrics.step("match"):
         result = match.find_strips(*prints, float(rate), args.settings, metrics)
     status(f"matched at {float(rate):.3f} fps {elapsed()}", done=True)
@@ -244,6 +254,7 @@ def run(args):
         encoding="utf-8")
     print(timings)
     print(f"Output: {out}   ({time.monotonic() - started:.0f}s)")
+    return out
 
 
 def main(argv=None):

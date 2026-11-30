@@ -125,6 +125,12 @@ async function load() {
     try {
       const response = await fetch(`segment/${number}.mp4`, { signal: abort.signal });
       if (!response.ok) throw new Error(`server said ${response.status}`);
+      if (response.headers.get("X-Instance") !== shown.instance) {
+        // A restarted server: its segments may belong to other videos.
+        await checkServer();
+        await pause(1000);
+        continue;
+      }
       const bytes = await response.arrayBuffer();
       await evict();
       await append(number, bytes);
@@ -217,7 +223,7 @@ const LIST_HEIGHT = 120;     // the least room to leave for the differences
 /** Size the picture so that everything fits in the window. */
 function fit() {
   const app = $("app");
-  const aspect = 2 * data.paneWidth / data.paneHeight;
+  const aspect = data ? 2 * data.paneWidth / data.paneHeight : 32 / 9;
   let width = innerWidth;
   // Narrowing can rewrap the controls and change their height, so settle twice.
   for (let pass = 0; pass < 2; pass++) {
@@ -584,6 +590,7 @@ function controls() {
 
   document.addEventListener("keydown", (event) => {
     if (event.ctrlKey || event.metaKey || event.altKey || event.target.tagName === "SELECT") return;
+    if ($("changed").open) return;
     const step = event.shiftKey ? 30 : 5;
     const frame = (direction) => {
       video.pause();
@@ -645,23 +652,133 @@ function tick() {
   requestAnimationFrame(tick);
 }
 
+// ---------------------------------------------------------------- waiting
+
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function serverStatus() {
+  const response = await fetch("status.json");
+  if (!response.ok) throw new Error(`server said ${response.status}`);
+  return response.json();
+}
+
+function showNames(names) {
+  for (const side of ["a", "b"]) {
+    const channel = side === "a" ? "left" : "right";
+    $(`name-${side}`).textContent =
+      `${side.toUpperCase()} (${channel} audio)  ${names[side]}`;
+  }
+}
+
+function showAnalysis(status) {
+  showNames(status.names);
+  const matching = status.stage === "match" || status.stage === "opening";
+  const text = matching ? "MATCHING STRIPS" : "ANALYSING";
+  $("title").textContent = text;
+  $("stage-text").textContent = text;
+  const minutes = Math.floor(status.elapsed / 60);
+  const rest = String(Math.floor(status.elapsed % 60)).padStart(2, "0");
+  $("elapsed").textContent = `${minutes}:${rest}`;
+  for (const side of ["a", "b"]) {
+    const fill = $(`track-${side}`).querySelector(".progress");
+    const percent = Math.floor(status[side] * 100);
+    fill.style.width = `${status[side] * 100}%`;
+    fill.dataset.label = percent < 100 ? `reading video ${percent}%` : "read";
+  }
+  const overall = Math.floor((status.a + status.b) * 50);
+  document.title = matching ? "matching… · strip review" : `${overall}% · strip review`;
+}
+
+/** Show progress until the server has a comparison to review. */
+async function analysed() {
+  fit();
+  window.addEventListener("resize", fit);
+  for (;;) {
+    let status = null;
+    try {
+      status = await serverStatus();
+    } catch (error) {
+      $("title").textContent = "waiting for the server…";
+    }
+    if (status?.state === "ready") {
+      shown = status;
+      break;
+    }
+    if (status?.state === "error") {
+      $("analysis").classList.add("failed");
+      $("title").textContent = "ANALYSIS FAILED";
+      $("stage-text").textContent = "ANALYSIS FAILED";
+      $("analysis").querySelector("small").textContent = status.message;
+      document.title = "failed · strip review";
+      shown = status;
+      watchServer();
+      return false;
+    }
+    if (status) showAnalysis(status);
+    await pause(500);
+  }
+  window.removeEventListener("resize", fit);
+  return true;
+}
+
+let shown = null;   // the server status this page was built from
+
+/** Tell the user, unmissably, when the server no longer matches this page. */
+function offerReload(status) {
+  const different = status.videos !== shown.videos;
+  $("changed-title").textContent =
+    different ? "THE VIDEOS HAVE CHANGED" : "THE SERVER RESTARTED";
+  for (const side of ["a", "b"]) {
+    $(`changed-${side}`).textContent =
+      `${different ? "new " : ""}${side.toUpperCase()}: ${status.names[side]}`;
+  }
+  const dialog = $("changed");
+  if (!dialog.open) {
+    $("video").pause();
+    if (document.fullscreenElement) document.exitFullscreen();
+    dialog.showModal();
+    document.title = "⟳ reload · strip review";
+  }
+}
+
+async function checkServer() {
+  try {
+    const status = await serverStatus();
+    if (status.instance !== shown.instance) offerReload(status);
+    if ($("status").textContent === "server not reachable") $("status").textContent = "";
+  } catch (error) {
+    $("status").textContent = "server not reachable";
+  }
+}
+
+async function watchServer() {
+  for (;;) {
+    await pause(2000);
+    await checkServer();
+  }
+}
+
 async function start() {
+  $("reload").onclick = () => location.reload();
+  // Escape must not dismiss a warning that the page is stale.
+  $("changed").addEventListener("cancel", (event) => event.preventDefault());
+  if (!await analysed()) return;
   data = await (await fetch("timeline.json")).json();
   itemStarts = [];
   totalFrames = 0;
   for (const item of data.items) { itemStarts.push(totalFrames); totalFrames += item.length; }
   document.documentElement.style.setProperty(
     "--aspect", (2 * data.paneWidth / data.paneHeight).toFixed(4));
-  for (const side of ["a", "b"]) {
-    const channel = side === "a" ? "left" : "right";
-    $(`name-${side}`).textContent =
-      `${side.toUpperCase()} (${channel} audio)  ${data.videos[side].name}`;
-    scrubbable(side);
-  }
+  showNames({ a: data.videos.a.name, b: data.videos.b.name });
+  for (const side of ["a", "b"]) scrubbable(side);
   view.span = longest();
   listDifferences();
   controls();
+  $("app").classList.remove("asleep");
+  $("app").classList.add("awake");
+  document.title = "ready · strip review";
   drawBars();
+  watchServer();
 
   if (!window.MediaSource || !MediaSource.isTypeSupported(data.codecs)) {
     throw new Error("this browser cannot play the review stream");

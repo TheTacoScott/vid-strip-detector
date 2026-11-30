@@ -1,9 +1,11 @@
 """Review a comparison in a web browser, transcoding only what gets watched.
 
+    python3 -m stripdetect.serve A B
     python3 -m stripdetect.serve OUTPUT_DIR
 
-OUTPUT_DIR is a directory a previous run wrote report.json into. The server
-sends a page, the diff timeline, and short fragmented MP4 segments of the two
+Given two videos, the server starts at once and analyses them while the page
+waits; OUTPUT_DIR instead reopens a directory a previous run wrote report.json
+into. The server sends a page, the diff timeline, and short fragmented MP4 segments of the two
 videos side by side (A in the left audio channel, B in the right). Segments are
 rendered when first asked for, a few more are rendered ahead, and all are
 cached. Overlays are drawn by the page, not burned into the video.
@@ -21,13 +23,15 @@ import shutil
 import sys
 import threading
 import time
+import traceback
+import uuid
 from dataclasses import asdict, dataclass
 from fractions import Fraction
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import match, render, timeline
+from . import cli, match, render, timeline
 from .media import MediaError, probe
 
 WEB = Path(__file__).with_name("web")
@@ -261,8 +265,81 @@ class Renderer:
             thread.join(timeout=30)
 
 
-def make_server(review: Review, renderer: Renderer, host: str, port: int):
-    description = json.dumps(review.describe()).encode()
+def video_identity(paths) -> str:
+    """Changes when either video is a different file (or has been rewritten)."""
+    parts = []
+    for path in paths:
+        try:
+            stat = Path(path).stat()
+            parts.append([str(Path(path).resolve()), stat.st_size, stat.st_mtime_ns])
+        except OSError:
+            parts.append([str(path)])
+    return hashlib.sha1(json.dumps(parts).encode()).hexdigest()
+
+
+class Session:
+    """What the server is showing: a comparison being prepared, then ready."""
+
+    def __init__(self, paths=("", "")):
+        # These let an open page notice that the server was restarted, and
+        # whether it now shows other videos.
+        self.instance = uuid.uuid4().hex
+        self.review = self.renderer = self.description = None
+        self._status = {"state": "analysing", "stage": "starting",
+                        "names": {side: Path(p).name for side, p in zip("ab", paths)},
+                        "videos": video_identity(paths), "a": 0.0, "b": 0.0}
+        self._started = time.monotonic()
+        self._lock = threading.Lock()
+
+    def notify(self, stage, side=None, fraction=None):
+        with self._lock:
+            self._status["stage"] = stage
+            if side:
+                self._status[side] = round(fraction, 4)
+
+    def ready(self, review: Review, renderer: Renderer):
+        self.review, self.renderer = review, renderer
+        self.description = json.dumps(review.describe()).encode()
+        with self._lock:
+            self._status["state"] = "ready"
+
+    def fail(self, message):
+        with self._lock:
+            self._status.update(state="error", message=message)
+
+    def status(self) -> dict:
+        with self._lock:
+            return {**self._status, "instance": self.instance,
+                    "elapsed": round(time.monotonic() - self._started, 1)}
+
+    def prepare(self, videos, directory, pane_width, cache, fingerprints,
+                clear_cache=False):
+        """Analyse `videos` if given, then open the review in `directory`."""
+        try:
+            if videos:
+                args = [*videos, "--render", "none", "--cache", str(fingerprints)]
+                if directory:
+                    args += ["--out", str(directory)]
+                directory = cli.run(cli.parse_args(args), self.notify)
+            self.notify("opening")
+            review = Review(directory, pane_width)
+            renderer = Renderer(review, cache)
+            if clear_cache:
+                shutil.rmtree(renderer.directory)
+                renderer.directory.mkdir(parents=True)
+            self.ready(review, renderer)
+            print(f"Ready: {len(review.items)} strips, "
+                  f"{len(review.segments)} segments", flush=True)
+        except Exception as error:  # whatever it is, the page must hear of it
+            traceback.print_exc()
+            self.fail(f"{type(error).__name__}: {error}")
+
+    def close(self):
+        if self.renderer:
+            self.renderer.close()
+
+
+def make_server(session: Session, host: str, port: int):
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -274,14 +351,20 @@ def make_server(review: Review, renderer: Renderer, host: str, port: int):
                 if path in PAGES:
                     name, kind = PAGES[path]
                     self._send((WEB / name).read_bytes(), kind)
+                elif path == "/status.json":
+                    self._send(json.dumps(session.status()).encode(),
+                               "application/json")
+                elif (path == "/timeline.json" or segment) and not session.review:
+                    self.send_error(HTTPStatus.SERVICE_UNAVAILABLE)
                 elif path == "/timeline.json":
-                    self._send(description, "application/json")
-                elif segment and int(segment[1]) < len(review.segments):
+                    self._send(session.description, "application/json")
+                elif segment and int(segment[1]) < len(session.review.segments):
                     started = time.monotonic()
-                    data = renderer.get(int(segment[1])).read_bytes()
+                    data = session.renderer.get(int(segment[1])).read_bytes()
                     waited = time.monotonic() - started
-                    self._send(data, "video/mp4",
-                               {"Server-Timing": f"render;dur={waited * 1000:.0f}"})
+                    self._send(data, "video/mp4", {
+                        "Server-Timing": f"render;dur={waited * 1000:.0f}",
+                        "X-Instance": session.instance})
                 else:
                     self.send_error(HTTPStatus.NOT_FOUND)
             except (BrokenPipeError, ConnectionResetError):
@@ -311,8 +394,13 @@ def make_server(review: Review, renderer: Renderer, host: str, port: int):
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="stripdetect.serve", description="Review a comparison in a web browser.")
-    parser.add_argument("directory", type=Path,
-                        help="output directory containing report.json")
+    parser.add_argument("inputs", nargs="+", metavar="A B | OUTPUT_DIR",
+                        help="two videos to compare, or an output directory "
+                             "containing report.json")
+    parser.add_argument("-o", "--out", type=Path,
+                        help="where to write reports when comparing two videos")
+    parser.add_argument("--fingerprints", type=Path, default=cli.DEFAULT_CACHE,
+                        help="fingerprint cache (default: %(default)s)")
     parser.add_argument("--host", default="127.0.0.1",
                         help="address to listen on; 0.0.0.0 allows other machines "
                              "(no authentication) (default: %(default)s)")
@@ -326,26 +414,35 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.pane_width < 320 or args.pane_width % 2:
         parser.error("--pane-width must be an even number, at least 320")
+    if len(args.inputs) > 2:
+        parser.error("give two videos, or one output directory")
+    videos = args.inputs if len(args.inputs) == 2 else None
+    directory = args.out if videos else Path(args.inputs[0])
     try:
-        review = Review(args.directory, args.pane_width)
-        renderer = Renderer(review, args.cache)
-        if args.clear_cache:
-            shutil.rmtree(renderer.directory)
-            renderer.directory.mkdir(parents=True)
-        server = make_server(review, renderer, args.host, args.port)
+        # Fail straight away on a mistyped path, before serving anything.
+        if videos:
+            paths = [probe(v).path for v in videos]
+        else:
+            report = json.loads((directory / "report.json").read_text())
+            paths = [report[k]["path"] for k in "ab"]
+        session = Session(paths)
+        server = make_server(session, args.host, args.port)
     except (MediaError, OSError, KeyError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
-    print(f"{len(review.items)} strips, {len(review.segments)} segments")
     print(f"Listening on http://{args.host}:{server.server_port}/  (Ctrl+C to stop)",
           flush=True)
+    threading.Thread(
+        target=session.prepare, daemon=True,
+        args=(videos, directory, args.pane_width, args.cache, args.fingerprints,
+              args.clear_cache)).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         server.server_close()
-        renderer.close()
+        session.close()
     return 0
 
 
